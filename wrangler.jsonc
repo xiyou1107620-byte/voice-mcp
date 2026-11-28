@@ -2,14 +2,30 @@
   "name": "voice-mcp",
   "main": "src/index.ts",
   "compatibility_date": "2025-04-01",
-  "compatibility_flags": ["nodejs_compat"],
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
   "durable_objects": {
-    "bindings": [{ "name": "VOICE_AUDIO_CACHE", "class_name": "VoiceAudioCache" }]
+    "bindings": [
+      {
+        "name": "VOICE_AUDIO_CACHE",
+        "class_name": "VoiceAudioCache"
+      }
+    ]
   },
-  "migrations": [{ "tag": "voice-audio-cache-v1", "new_sqlite_classes": ["VoiceAudioCache"] }],
+  "migrations": [
+    {
+      "tag": "voice-audio-cache-v1",
+      "new_sqlite_classes": [
+        "VoiceAudioCache"
+      ]
+    }
+  ],
   "vars": {
     "ELEVENLABS_MODEL_ID": "eleven_v4",
-    "VOICE_SFX_URL": "https://haven.rain4haven99.cyou/api/voice-sfx/mix"
+    "VOICE_SFX_URL": "https://haven.rain4haven99.cyou/api/voice-sfx/mix",
+    "TTS_PROVIDER": "elevenlabs",
+    "ELEVENLABS_VOICE_ID": "K9ENxbvO2Rqwy6ihwCZg"
   },
   "observability": {
     "enabled": true
