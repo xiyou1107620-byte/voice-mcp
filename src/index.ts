@@ -3046,19 +3046,17 @@ async function readLatestVoiceEvent(origin: string): Promise<VoiceEvent | null> 
   return await response.json<VoiceEvent>();
 }
 
-// Short-lived signed playback links work in clients without MCP Apps support.
-async function playbackSignature(token: string, text: string, expires: number): Promise<string> {
+// Signed playback links work in clients without MCP Apps support.
+async function playbackSignature(token: string, text: string): Promise<string> {
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(token), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const signature = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(expires + ":" + text)));
+  const signature = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(text)));
   return Array.from(signature, b => b.toString(16).padStart(2, "0")).join("");
 }
 
 async function createPlaybackUrl(origin: string, token: string, text: string): Promise<string> {
-  const expires = Math.floor(Date.now() / 1000) + 3600;
   const url = new URL("/play", origin);
   url.searchParams.set("text", text);
-  url.searchParams.set("expires", String(expires));
-  url.searchParams.set("sig", await playbackSignature(token, text, expires));
+  url.searchParams.set("sig", await playbackSignature(token, text));
   return url.toString();
 }
 
@@ -3179,18 +3177,16 @@ export default {
       return new Response(null, { headers: corsHeaders });
     }
 
-    // A signed, expiring link can play audio without exposing the private MCP token.
+    // A signed link can play audio without exposing the private MCP token.
     if (path === '/play' && request.method === 'GET') {
       const token = (env as Env & { MCP_TOKEN?: string }).MCP_TOKEN;
       const text = url.searchParams.get('text') || '';
-      const expires = Number(url.searchParams.get('expires'));
       const suppliedSig = url.searchParams.get('sig') || '';
-      if (!token || token.length < 24 || !text || !Number.isSafeInteger(expires) ||
-          expires < Math.floor(Date.now() / 1000) || expires > Math.floor(Date.now() / 1000) + 3600 ||
+      if (!token || token.length < 24 || !text ||
           !/^[a-f0-9]{64}$/.test(suppliedSig)) {
-        return new Response('Invalid or expired audio link', { status: 403 });
+        return new Response('Invalid audio link', { status: 403 });
       }
-      const expectedSig = await playbackSignature(token, text, expires);
+      const expectedSig = await playbackSignature(token, text);
       let diff = 0;
       for (let i = 0; i < 64; i++) diff |= suppliedSig.charCodeAt(i) ^ expectedSig.charCodeAt(i);
       if (diff !== 0) return new Response('Invalid audio link', { status: 403 });
