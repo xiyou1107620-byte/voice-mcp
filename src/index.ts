@@ -3163,6 +3163,21 @@ export default {
       return new Response(null, { headers: corsHeaders });
     }
 
+    // Require a private bearer token on all application endpoints.
+    const token = (env as Env & { MCP_TOKEN?: string }).MCP_TOKEN;
+    if (path !== '/' && path !== '') {
+      if (!token || token.length < 32) {
+        return new Response('Access token not configured', { status: 503, headers: corsHeaders });
+      }
+      const supplied = request.headers.get('Authorization') || '';
+      const encoder = new TextEncoder();
+      const expected = encoder.encode('Bearer ' + token);
+      const actual = encoder.encode(supplied);
+      if (actual.length !== expected.length || !crypto.subtle.timingSafeEqual(actual, expected)) {
+        return new Response('Unauthorized', { status: 401, headers: { ...corsHeaders, 'Cache-Control': 'no-store' } });
+      }
+    }
+
     // MCP Endpoint
     if (path === '/mcp' || path === '/mcp/' || path === '/sse') {
       const server = createVoiceServer(env, url.origin);
