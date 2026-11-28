@@ -3166,7 +3166,7 @@ export default {
     // Require a private bearer token on all application endpoints.
     const token = (env as Env & { MCP_TOKEN?: string }).MCP_TOKEN;
     if (path !== '/' && path !== '') {
-      if (!token || token.length < 32) {
+      if (!token || token.length < 18) {
         return new Response('Access token not configured', { status: 503, headers: corsHeaders });
       }
       const supplied = request.headers.get('Authorization') || '';
