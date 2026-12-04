@@ -2843,6 +2843,10 @@ export class VoiceAudioCache extends DurableObject<Env> {
   private pending?: Promise<AudioResult>;
 
   async fetch(request: Request): Promise<Response> {
+    if (request.method === "GET" && new URL(request.url).pathname === "/playback") {
+      const result = await this.readStoredAudio();
+      return result ? Response.json(result) : new Response("Audio unavailable", { status: 404 });
+    }
     const input = normalizeSpeakInput(await request.json<SpeakInput>());
     const inputError = getSpeakInputError(input.text);
     if (inputError) return Response.json({ success: false, error: inputError }, { status: 400 });
@@ -2862,17 +2866,21 @@ export class VoiceAudioCache extends DurableObject<Env> {
     }
   }
 
-  private async readOrGenerate(input: SpeakInput): Promise<AudioResult> {
+  private async readStoredAudio(): Promise<AudioResult | null> {
     const count = await this.ctx.storage.get<number>("chunks");
-    if (count !== undefined) {
-      const pieces: string[] = [];
-      for (let i = 0; i < count; i++) {
-        const piece = await this.ctx.storage.get<string>(`chunk:${i}`);
-        if (piece === undefined) throw new Error("Voice cache is incomplete");
-        pieces.push(piece);
-      }
-      return { ...JSON.parse(pieces.join("")), cache_status: "HIT" };
+    if (count === undefined) return null;
+    const pieces: string[] = [];
+    for (let i = 0; i < count; i++) {
+      const piece = await this.ctx.storage.get<string>(`chunk:${i}`);
+      if (piece === undefined) throw new Error("Voice cache is incomplete");
+      pieces.push(piece);
     }
+    return { ...JSON.parse(pieces.join("")), cache_status: "HIT" };
+  }
+
+  private async readOrGenerate(input: SpeakInput): Promise<AudioResult> {
+    const stored = await this.readStoredAudio();
+    if (stored) return stored;
     const result = await generateUncachedAudio(this.env, input);
     if (result.success && result.audio_base64) {
       const serialized = JSON.stringify(result);
@@ -2890,9 +2898,9 @@ export class VoiceAudioCache extends DurableObject<Env> {
   }
 }
 
-async function generateAudio(env: Env, input: SpeakInput): Promise<AudioResult> {
+async function generateAudio(env: Env, input: SpeakInput, cacheKey?: string): Promise<AudioResult> {
   // Never fall back to paid synthesis if persistent storage is unavailable.
-  const key = await getVoiceAudioCacheKey(env, input);
+  const key = cacheKey ?? await getVoiceAudioCacheKey(env, input);
   const stub = env.VOICE_AUDIO_CACHE.get(env.VOICE_AUDIO_CACHE.idFromName(key));
   const response = await stub.fetch("https://voice-cache/synthesize", {
     method: "POST",
@@ -3047,16 +3055,21 @@ async function readLatestVoiceEvent(origin: string): Promise<VoiceEvent | null> 
 }
 
 // Signed playback links work in clients without MCP Apps support.
-async function playbackSignature(token: string, text: string): Promise<string> {
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(token), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const signature = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(text)));
+async function playbackSignature(token: string, value: string, version: "legacy" | "1"): Promise<string> {
+  // Legacy links signed arbitrary text with SHA-256. Use a different HMAC
+  // algorithm so an old text signature cannot authorize a cache reference.
+  const hash = version === "1" ? "SHA-384" : "SHA-256";
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(token), { name: "HMAC", hash }, false, ["sign"]);
+  const payload = version === "1" ? `voice-mcp/play/v1:${value}` : value;
+  const signature = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(payload)));
   return Array.from(signature, b => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function createPlaybackUrl(origin: string, token: string, text: string): Promise<string> {
+async function createPlaybackUrl(origin: string, token: string, cacheKey: string): Promise<string> {
   const url = new URL("/play", origin);
-  url.searchParams.set("text", text);
-  url.searchParams.set("sig", await playbackSignature(token, text));
+  url.searchParams.set("v", "1");
+  url.searchParams.set("id", cacheKey);
+  url.searchParams.set("sig", await playbackSignature(token, cacheKey, "1"));
   return url.toString();
 }
 
@@ -3124,7 +3137,8 @@ function createVoiceServer(env: Env, origin: string): McpServer {
         };
       }
 
-      const result = await generateAudio(env, input);
+      const cacheKey = await getVoiceAudioCacheKey(env, input);
+      const result = await generateAudio(env, input, cacheKey);
 
       if (result.success && result.audio_base64) {
         try {
@@ -3135,7 +3149,7 @@ function createVoiceServer(env: Env, origin: string): McpServer {
 
         return {
           content: [
-            { type: "text" as const, text: `🎙️ ${botName} says: "${text}"\\n▶ Play audio: ${await createPlaybackUrl(origin, (env as Env & { MCP_TOKEN?: string }).MCP_TOKEN || "", input.text)}` },
+            { type: "text" as const, text: `🎙️ ${botName} says: "${text}"\\n▶ Play audio: ${await createPlaybackUrl(origin, (env as Env & { MCP_TOKEN?: string }).MCP_TOKEN || "", cacheKey)}` },
           ],
           structuredContent: {
             text: text,
@@ -3180,17 +3194,32 @@ export default {
     // A signed link can play audio without exposing the private MCP token.
     if (path === '/play' && request.method === 'GET') {
       const token = (env as Env & { MCP_TOKEN?: string }).MCP_TOKEN;
-      const text = url.searchParams.get('text') || '';
-      const suppliedSig = url.searchParams.get('sig') || '';
-      if (!token || token.length < 24 || !text ||
-          !/^[a-f0-9]{64}$/.test(suppliedSig)) {
+      const version = url.searchParams.get('v') ?? 'legacy';
+      if (version !== '1' && version !== 'legacy') {
         return new Response('Invalid audio link', { status: 403 });
       }
-      const expectedSig = await playbackSignature(token, text);
+      const value = url.searchParams.get(version === '1' ? 'id' : 'text') || '';
+      const suppliedSig = url.searchParams.get('sig') || '';
+      if (!token || token.length < 24 ||
+          (version === '1' ? !/^[a-f0-9]{64}$/.test(value) || !/^[a-f0-9]{96}$/.test(suppliedSig)
+            : !value || !/^[a-f0-9]{64}$/.test(suppliedSig))) {
+        return new Response('Invalid audio link', { status: 403 });
+      }
+      const expectedSig = await playbackSignature(token, value, version);
       let diff = 0;
-      for (let i = 0; i < 64; i++) diff |= suppliedSig.charCodeAt(i) ^ expectedSig.charCodeAt(i);
+      for (let i = 0; i < expectedSig.length; i++) diff |= suppliedSig.charCodeAt(i) ^ expectedSig.charCodeAt(i);
       if (diff !== 0) return new Response('Invalid audio link', { status: 403 });
-      const result = await generateAudio(env, normalizeSpeakInput({ text }));
+      let result: AudioResult;
+      if (version === '1') {
+        const cache = env.VOICE_AUDIO_CACHE;
+        if (!cache) return new Response('Audio unavailable', { status: 503 });
+        const stub = cache.get(cache.idFromName(value));
+        const response = await stub.fetch("https://voice-cache/playback");
+        if (!response.ok) return new Response('Audio unavailable', { status: response.status === 404 ? 404 : 502 });
+        result = await response.json<AudioResult>();
+      } else {
+        result = await generateAudio(env, normalizeSpeakInput({ text: value }));
+      }
       if (!result.success || !result.audio_base64) {
         return new Response(result.error || 'Audio unavailable', { status: 502 });
       }
